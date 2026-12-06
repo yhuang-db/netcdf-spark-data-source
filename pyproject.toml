@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "netcdf-spark"
+version = "0.1.0"
+description = "Read NetCDF files into Spark DataFrames with the PySpark Python Data Source API"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyspark>=4.1",
+    "netCDF4>=1.6",
+    "numpy>=1.24",
+    "pyarrow>=14",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pandas>=2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/netcdf_spark"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+pythonpath = ["src"]
+markers = ["e2e: end-to-end tests that start a local SparkSession"]
