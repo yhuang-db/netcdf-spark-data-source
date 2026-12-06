@@ -7,7 +7,7 @@ name = "netcdf-spark"
 version = "0.1.0"
 description = "Read NetCDF files into Spark DataFrames with the PySpark Python Data Source API"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "pyspark>=4.1",
     "netCDF4>=1.6",
