@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Iterator, List, Sequence
+from typing import Iterable, Iterator, List, Sequence
 
 import netCDF4
 import pyarrow as pa
-from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+from pyspark.sql.datasource import DataSource, DataSourceReader, Filter, InputPartition
 from pyspark.sql.types import StructType
 
+from .filters import dimension_range, supported_filters
 from .options import NetCDFOptions, parse_options
 from .partitions import NetCDFPartition, split_ranges
-from .reader import read_partition
+from .reader import dimension_values, read_partition
 from .schema import Layout, check_compatible, infer_layout
 
 
@@ -52,6 +53,7 @@ class NetCDFReader(DataSourceReader):
     def __init__(self, options: NetCDFOptions, schema: StructType):
         self.options = options
         self.layout = _infer(options)
+        self.pushed_filters: List[Filter] = []
         expected = self.layout.to_struct_type()
         if [f.name for f in schema.fields] != [f.name for f in expected.fields]:
             raise ValueError(
@@ -59,13 +61,31 @@ class NetCDFReader(DataSourceReader):
                 f"the inferred schema is {expected.simpleString()}"
             )
 
+    def pushFilters(self, filters: List[Filter]) -> Iterable[Filter]:
+        """Use filters on dimension columns to skip reading non-matching indices.
+
+        Every filter is still returned, so Spark re-checks it on the rows read:
+        pruning is by index range and may keep a few non-matching rows.
+        """
+        self.pushed_filters = supported_filters(filters, self.layout)
+        return filters
+
     def _file_ranges(self, ds) -> Sequence[tuple]:
-        return [(0, len(ds.dimensions[dim])) for dim in self.layout.dimensions]
+        ranges = []
+        for dim, column in zip(self.layout.dimensions, self.layout.dimension_columns):
+            size = len(ds.dimensions[dim])
+            if not self.pushed_filters:
+                ranges.append((0, size))
+                continue
+            coords = dimension_values(ds, column, 0, size)
+            ranges.append(dimension_range(coords, column, self.pushed_filters))
+        return ranges
 
     def partitions(self) -> List[InputPartition]:
         result: List[InputPartition] = []
         for path in self.options.paths:
             with netCDF4.Dataset(path, "r") as ds:
+                ds.set_auto_maskandscale(self.options.mask_and_scale)
                 check_compatible(ds, self.layout, path)
                 ranges = self._file_ranges(ds)
             result.extend(split_ranges(path, ranges, self.options.chunk_size))

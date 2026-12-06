@@ -64,7 +64,8 @@ def to_arrow(values, column: Column) -> pa.Array:
     return pa.array(data, type=arrow_type, mask=mask)
 
 
-def _dimension_values(ds, column: Column, start: int, stop: int):
+def dimension_values(ds, column: Column, start: int, stop: int):
+    """Values of a dimension column for indices ``start:stop``."""
     if not column.has_coordinate:
         return np.arange(start, stop, dtype=np.int64)
     var = ds.variables[column.source]
@@ -94,7 +95,7 @@ def read_partition(
         dim_columns = layout.dimension_columns
         for axis, column in enumerate(dim_columns):
             start, stop = partition.ranges[axis]
-            coords = _dimension_values(ds, column, start, stop)
+            coords = dimension_values(ds, column, start, stop)
             expand = [1] * len(shape)
             expand[axis] = shape[axis]
             if np.ma.isMaskedArray(coords):
