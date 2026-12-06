@@ -32,7 +32,7 @@ def decode_cf_times(values: np.ndarray, var) -> np.ndarray:
     result = np.asarray(dates, dtype="datetime64[us]")
     if mask.any():
         result = result.copy()
-        result[mask] = np.datetime64("NaT")
+        result[mask] = np.datetime64("NaT", "us")
     return result
 
 
