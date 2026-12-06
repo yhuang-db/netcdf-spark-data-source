@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 import netCDF4
 import numpy as np
@@ -79,7 +80,13 @@ def make_nc(tmp_path):
 
 @pytest.fixture(scope="session")
 def spark():
-    """A local SparkSession with the netcdf data source registered."""
+    """A local SparkSession with the netcdf data source registered.
+
+    PySpark turns timestamps into naive local datetimes on collect(), so the
+    driver runs in UTC to make expected values independent of the machine.
+    """
+    os.environ["TZ"] = "UTC"
+    time.tzset()
     os.environ["PYSPARK_PYTHON"] = sys.executable
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [SRC, os.environ.get("PYTHONPATH")]))
     from pyspark.sql import SparkSession
