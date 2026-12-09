@@ -17,10 +17,21 @@ class NetCDFPartition(InputPartition):
     Attributes:
         path: The NetCDF file.
         ranges: ``(start, stop)`` index range for each dimension, in layout order.
+        sources: ``(variable, path)`` pairs for variables stored in another
+            file on the same grid (``mergeVariables``). Variables not listed
+            are read from ``path``.
     """
 
     path: str
     ranges: Tuple[Range, ...]
+    sources: Tuple[Tuple[str, str], ...] = ()
+
+    def source_of(self, variable: str) -> str:
+        """The file holding ``variable``."""
+        for name, path in self.sources:
+            if name == variable:
+                return path
+        return self.path
 
     @property
     def num_rows(self) -> int:
@@ -31,7 +42,10 @@ class NetCDFPartition(InputPartition):
 
 
 def split_ranges(
-    path: str, ranges: Sequence[Range], chunk_size: Optional[int]
+    path: str,
+    ranges: Sequence[Range],
+    chunk_size: Optional[int],
+    sources: Tuple[Tuple[str, str], ...] = (),
 ) -> List[NetCDFPartition]:
     """Split a file's ``ranges`` into partitions along the first dimension.
 
@@ -42,11 +56,11 @@ def split_ranges(
     if any(stop <= start for start, stop in ranges):
         return []
     if not ranges or chunk_size is None:
-        return [NetCDFPartition(path, ranges)]
+        return [NetCDFPartition(path, ranges, sources)]
 
     first_start, first_stop = ranges[0]
     rest = ranges[1:]
     return [
-        NetCDFPartition(path, ((start, min(start + chunk_size, first_stop)),) + rest)
+        NetCDFPartition(path, ((start, min(start + chunk_size, first_stop)),) + rest, sources)
         for start in range(first_start, first_stop, chunk_size)
     ]

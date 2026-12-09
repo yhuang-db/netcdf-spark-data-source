@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import Iterator, List, Optional
 
 import netCDF4
@@ -89,8 +90,17 @@ def read_partition(
 
     wanted = set(layout.output_names)
     arrays = {}
-    with netCDF4.Dataset(partition.path, "r") as ds:
-        ds.set_auto_maskandscale(options.mask_and_scale)
+    with ExitStack() as stack:
+        opened = {}
+
+        def dataset(path):
+            if path not in opened:
+                handle = stack.enter_context(netCDF4.Dataset(path, "r"))
+                handle.set_auto_maskandscale(options.mask_and_scale)
+                opened[path] = handle
+            return opened[path]
+
+        ds = dataset(partition.path)
 
         # Dimension columns are the coordinate values broadcast over the
         # hyperslab. Dimensions pruned from the schema are skipped.
@@ -110,7 +120,7 @@ def read_partition(
             arrays[column.name] = to_arrow(flat, column)
 
         for column in layout.variable_columns:
-            var = ds.variables[column.source]
+            var = dataset(partition.source_of(column.source)).variables[column.source]
             values = var[slices]
             if column.is_time:
                 values = decode_cf_times(values, var)

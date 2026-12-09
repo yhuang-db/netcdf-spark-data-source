@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from typing import Iterable, Iterator, List, Sequence
 
 import netCDF4
@@ -10,15 +11,24 @@ from pyspark.sql.datasource import DataSource, DataSourceReader, Filter, InputPa
 from pyspark.sql.types import StructType
 
 from .filters import dimension_range, supported_filters
+from .merge import group_files, open_merged
 from .options import NetCDFOptions, parse_options
 from .partitions import NetCDFPartition, split_ranges
 from .reader import dimension_values, read_partition
 from .schema import Layout, check_compatible, infer_layout, prune_layout
 
 
+def _open_for_inference(stack: ExitStack, options: NetCDFOptions):
+    """The dataset schema inference looks at: the first file, or with
+    ``mergeVariables`` a merged view of every distinct kind of file."""
+    if options.merge_variables:
+        return open_merged(stack, options.paths)
+    return stack.enter_context(netCDF4.Dataset(options.paths[0], "r"))
+
+
 def _infer(options: NetCDFOptions) -> Layout:
-    with netCDF4.Dataset(options.paths[0], "r") as ds:
-        return infer_layout(ds, options)
+    with ExitStack() as stack:
+        return infer_layout(_open_for_inference(stack, options), options)
 
 
 def _layout_for(options: NetCDFOptions, schema: StructType) -> Layout:
@@ -27,7 +37,8 @@ def _layout_for(options: NetCDFOptions, schema: StructType) -> Layout:
     That is the inferred layout, unless the user gave a schema with
     ``spark.read.schema(...)``: then only its columns are read.
     """
-    with netCDF4.Dataset(options.paths[0], "r") as ds:
+    with ExitStack() as stack:
+        ds = _open_for_inference(stack, options)
         full = infer_layout(ds, options)
         if full.to_struct_type() == schema:
             return full
@@ -88,7 +99,28 @@ class NetCDFScanReader(DataSourceReader):
             ranges.append(dimension_range(coords, column, self.pushed_filters))
         return ranges
 
+    def _merged_partitions(self) -> List[InputPartition]:
+        result: List[InputPartition] = []
+        for grid_path, sources in group_files(self.options.paths, self.layout):
+            with netCDF4.Dataset(grid_path, "r") as ds:
+                ds.set_auto_maskandscale(self.options.mask_and_scale)
+                ranges = self._file_ranges(ds)
+            others = tuple((v, p) for v, p in sources.items() if p != grid_path)
+            result.extend(split_ranges(grid_path, ranges, self.options.chunk_size, others))
+        return result
+
     def partitions(self) -> List[InputPartition]:
+        if self.options.merge_variables:
+            result = self._merged_partitions()
+        else:
+            result = self._file_partitions()
+        if not result:
+            # Spark needs at least one partition; an empty one yields no rows.
+            empty = tuple((0, 0) for _ in self.layout.dimensions)
+            result.append(NetCDFPartition(self.options.paths[0], empty))
+        return result
+
+    def _file_partitions(self) -> List[InputPartition]:
         result: List[InputPartition] = []
         for path in self.options.paths:
             with netCDF4.Dataset(path, "r") as ds:
@@ -96,10 +128,6 @@ class NetCDFScanReader(DataSourceReader):
                 check_compatible(ds, self.layout, path)
                 ranges = self._file_ranges(ds)
             result.extend(split_ranges(path, ranges, self.options.chunk_size))
-        if not result:
-            # Spark needs at least one partition; an empty one yields no rows.
-            empty = tuple((0, 0) for _ in self.layout.dimensions)
-            result.append(NetCDFPartition(self.options.paths[0], empty))
         return result
 
     def read(self, partition: NetCDFPartition) -> Iterator[pa.RecordBatch]:
