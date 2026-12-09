@@ -6,3 +6,8 @@ dist/
 build/
 .pytest_cache/
 .DS_Store
+
+# Downloaded ERA5 data and experiment outputs
+data/
+experiments/output/
+*.parquet/
