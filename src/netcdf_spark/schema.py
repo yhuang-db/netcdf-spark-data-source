@@ -8,7 +8,7 @@ coordinate variable), followed by one column per selected data variable.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
@@ -50,15 +50,32 @@ class Column:
 
 @dataclass(frozen=True)
 class Layout:
-    """The table layout shared by every file of a read."""
+    """The table layout shared by every file of a read.
+
+    Attributes:
+        dimensions: Dimensions of the selected variables, in file order.
+        variables: Variables that are read (only those in ``columns``).
+        columns: Output columns, in output order.
+        axes: One column per entry of ``dimensions``, whether or not it is an
+            output column. Planning and slicing use it; after schema pruning a
+            dimension can be sliced without being materialized.
+    """
 
     dimensions: Tuple[str, ...]
     variables: Tuple[str, ...]
     columns: Tuple[Column, ...]
+    axes: Tuple[Column, ...] = ()
 
     @property
     def dimension_columns(self) -> Tuple[Column, ...]:
+        """One column per dimension, in dimension order (output or not)."""
+        if self.axes:
+            return self.axes
         return tuple(c for c in self.columns if c.kind == "dimension")
+
+    @property
+    def output_names(self) -> Tuple[str, ...]:
+        return tuple(c.name for c in self.columns)
 
     @property
     def variable_columns(self) -> Tuple[Column, ...]:
@@ -168,7 +185,54 @@ def infer_layout(ds, options: NetCDFOptions) -> Layout:
     if duplicates:
         raise SchemaError(f"Duplicate column names: {', '.join(duplicates)}")
 
-    return Layout(dimensions=dimensions, variables=variables, columns=tuple(columns))
+    axes = tuple(c for c in columns if c.kind == "dimension")
+    return Layout(dimensions=dimensions, variables=variables, columns=tuple(columns), axes=axes)
+
+
+def prune_layout(ds, options: NetCDFOptions, schema: StructType) -> Layout:
+    """Layout restricted to the columns of a user-specified ``schema``.
+
+    The PySpark Data Source API does not push the columns a query needs into
+    the reader, so schema pruning is driven by the schema the user passes to
+    ``spark.read.schema(...)``. Each of its fields must be a column the file
+    would produce, with the same type. Variables that are not named are not
+    read at all, and dimension columns that are not named are not
+    materialized (their dimensions are still iterated, so the row count is
+    unchanged).
+
+    When the ``variables`` option is not set, the variables named in the
+    schema are the ones selected.
+    """
+    names = [f.name for f in schema.fields]
+    if not names:
+        raise SchemaError("The user-specified schema has no columns")
+    if options.variables is None:
+        wanted = tuple(
+            n for n in names if n in ds.variables and not is_coordinate(ds, n) and ds.variables[n].ndim > 0
+        )
+        if wanted:
+            options = replace(options, variables=wanted)
+    full = infer_layout(ds, options)
+
+    by_name = {c.name: c for c in full.columns}
+    kept = []
+    for field in schema.fields:
+        column = by_name.get(field.name)
+        if column is None:
+            available = ", ".join(f"{c.name} {c.data_type.simpleString()}" for c in full.columns)
+            raise SchemaError(f"Column '{field.name}' is not in the file. Available columns: {available}")
+        if field.dataType != column.data_type:
+            raise SchemaError(
+                f"Column '{field.name}' has type {column.data_type.simpleString()} in the file, "
+                f"but the schema says {field.dataType.simpleString()}"
+            )
+        kept.append(column)
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    if duplicates:
+        raise SchemaError(f"Duplicate column names in the schema: {', '.join(duplicates)}")
+
+    variables = tuple(c.source for c in kept if c.kind == "variable")
+    return Layout(dimensions=full.dimensions, variables=variables, columns=tuple(kept), axes=full.axes)
 
 
 def _variable_type(var, options: NetCDFOptions) -> DataType:

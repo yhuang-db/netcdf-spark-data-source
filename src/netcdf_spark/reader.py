@@ -87,13 +87,16 @@ def read_partition(
     shape = tuple(stop - start for start, stop in partition.ranges)
     slices = tuple(slice(start, stop) for start, stop in partition.ranges)
 
+    wanted = set(layout.output_names)
+    arrays = {}
     with netCDF4.Dataset(partition.path, "r") as ds:
         ds.set_auto_maskandscale(options.mask_and_scale)
-        arrays: List[pa.Array] = []
-        names: List[str] = []
 
-        dim_columns = layout.dimension_columns
-        for axis, column in enumerate(dim_columns):
+        # Dimension columns are the coordinate values broadcast over the
+        # hyperslab. Dimensions pruned from the schema are skipped.
+        for axis, column in enumerate(layout.dimension_columns):
+            if column.name not in wanted:
+                continue
             start, stop = partition.ranges[axis]
             coords = dimension_values(ds, column, start, stop)
             expand = [1] * len(shape)
@@ -104,25 +107,22 @@ def read_partition(
                 flat = np.ma.MaskedArray(data, mask=mask)
             else:
                 flat = np.broadcast_to(np.asarray(coords).reshape(expand), shape).ravel()
-            arrays.append(to_arrow(flat, column))
-            names.append(column.name)
+            arrays[column.name] = to_arrow(flat, column)
 
         for column in layout.variable_columns:
             var = ds.variables[column.source]
             values = var[slices]
             if column.is_time:
                 values = decode_cf_times(values, var)
-            arrays.append(to_arrow(_ravel(values), column))
-            names.append(column.name)
+            arrays[column.name] = to_arrow(_ravel(values), column)
 
         for column in layout.columns:
             if column.kind == "file":
-                arrays.append(pa.array([partition.path] * partition.num_rows, type=pa.string()))
-                names.append(column.name)
+                arrays[column.name] = pa.array([partition.path] * partition.num_rows, type=pa.string())
 
-    # Keep the column order of the layout.
-    order = [names.index(c.name) for c in layout.columns]
-    table = pa.Table.from_arrays([arrays[i] for i in order], names=[names[i] for i in order])
+    # Keep the column order of the layout (the order of a user schema, if any).
+    names = list(layout.output_names)
+    table = pa.Table.from_arrays([arrays[n] for n in names], names=names)
     yield from table.to_batches(max_chunksize=options.batch_size)
 
 

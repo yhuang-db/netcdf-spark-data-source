@@ -131,7 +131,7 @@ def test_reader_empty_selection_has_one_empty_partition(small_file):
     assert part.num_rows == 0
 
 
-def test_reader_rejects_user_schema(small_file):
+def test_reader_rejects_unknown_schema_column(small_file):
     opts = parse_options({"path": small_file})
-    with pytest.raises(ValueError, match="user-specified schema"):
+    with pytest.raises(ValueError, match="Column 'a' is not in the file"):
         NetCDFReader(opts, StructType([StructField("a", IntegerType())]))
