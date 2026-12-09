@@ -64,6 +64,8 @@ with exactly the same dimensions.
 | `includeFilePath` | `false` | Add a column holding each row's source file |
 | `filePathColumn` | `_file` | Name of that column |
 | `batchSize` | `65536` | Maximum rows per Arrow batch sent to Spark |
+| `mergeVariables` | `false` | Read variables stored in separate files on the same grid side by side (see below) |
+| `filterPushdown` | `true` | Push filters into the reader. Set `false` to read without `spark.sql.python.filterPushdown.enabled` |
 
 ```python
 df = (
@@ -78,6 +80,33 @@ df = (
 All files in one read must contain the selected variables with the same dimension names. Dimension sizes can differ,
 so files split along time can be read together.
 
+## Schema pruning
+
+The Python Data Source API does not tell a reader which columns a query uses, so Spark would otherwise decode every
+variable and dimension column and then drop the unused ones. Give a schema with only the columns you need, and the
+reader skips the rest: unnamed variables are not read from disk, and unnamed dimension columns are not built.
+
+```python
+df = spark.read.format("netcdf").schema("time timestamp, t2m double").load("era5/*/*.nc")
+```
+
+Each column must exist in the file with the same type (check `spark.read.format("netcdf").load(path).schema`). Without
+the `variables` option, the variables named in the schema are the ones read. Filters can only use columns in the schema.
+
+## Variables in separate files
+
+Archives such as ERA5 store one variable per file, for example `t2m/2020-01-01.nc` and `tp/2020-01-01.nc` on the
+same `(time, latitude, longitude)` grid. With `mergeVariables=true` the reader groups files by grid (dimension sizes and
+coordinate values) and reads every variable of a group into the same rows:
+
+```python
+df = spark.read.format("netcdf").option("mergeVariables", "true").load("era5/*/*.nc")
+# time, latitude, longitude, t2m, tp
+```
+
+Each selected variable must appear exactly once per grid. Schema inference opens one file of each distinct kind.
+See [example/README.md](example/README.md#era5-ecmwf-reanalysis) for a full ERA5 walk-through.
+
 ## Filter pushdown
 
 Filters on dimension columns (`=`, `<`, `<=`, `>`, `>=`, `IN`) are pushed into the reader, which then reads only
@@ -90,6 +119,13 @@ df.filter((df.lat >= 20) & (df.time > "2024-01-01 03:00:00"))
 ```
 
 Spark still applies the filters to the rows read, so results are the same with or without pushdown.
+A filter that matches no index of a file's dimension skips that file entirely, so a time filter over daily files
+opens only the days it needs.
+
+**Reuse caveat (Spark 4.3).** Spark keeps the partitions planned with pushed filters on the DataFrame's relation and
+reuses them for later queries on the same DataFrame that push no filter. So after `df.filter(...).count()`, a plain
+`df.count()` can return the filtered count. Until this is fixed in Spark, build a new DataFrame
+(`spark.read...load(...)`) for each query that filters.
 
 ## Limitations
 
