@@ -27,6 +27,8 @@ class NetCDFOptions:
         include_file_path: Add a column holding the source file of each row.
         file_path_column: Name of that column.
         batch_size: Maximum number of rows in one Arrow batch.
+        filter_pushdown: Implement ``pushFilters``. Turn it off to read with
+            ``spark.sql.python.filterPushdown.enabled`` unset (or false).
     """
 
     paths: Tuple[str, ...]
@@ -37,6 +39,7 @@ class NetCDFOptions:
     include_file_path: bool = False
     file_path_column: str = "_file"
     batch_size: int = 65536
+    filter_pushdown: bool = True
 
 
 def _parse_bool(name: str, value: str) -> bool:
@@ -123,4 +126,5 @@ def parse_options(options: Mapping[str, str]) -> NetCDFOptions:
         include_file_path=_parse_bool("includeFilePath", opts.get("includefilepath", "false")),
         file_path_column=str(opts.get("filepathcolumn", "_file")),
         batch_size=_parse_positive_int("batchSize", opts.get("batchsize", "65536")),
+        filter_pushdown=_parse_bool("filterPushdown", opts.get("filterpushdown", "true")),
     )

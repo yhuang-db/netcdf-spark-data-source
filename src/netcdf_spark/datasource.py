@@ -13,12 +13,25 @@ from .filters import dimension_range, supported_filters
 from .options import NetCDFOptions, parse_options
 from .partitions import NetCDFPartition, split_ranges
 from .reader import dimension_values, read_partition
-from .schema import Layout, check_compatible, infer_layout
+from .schema import Layout, check_compatible, infer_layout, prune_layout
 
 
 def _infer(options: NetCDFOptions) -> Layout:
     with netCDF4.Dataset(options.paths[0], "r") as ds:
         return infer_layout(ds, options)
+
+
+def _layout_for(options: NetCDFOptions, schema: StructType) -> Layout:
+    """The layout to read for the schema Spark passes to ``reader()``.
+
+    That is the inferred layout, unless the user gave a schema with
+    ``spark.read.schema(...)``: then only its columns are read.
+    """
+    with netCDF4.Dataset(options.paths[0], "r") as ds:
+        full = infer_layout(ds, options)
+        if full.to_struct_type() == schema:
+            return full
+        return prune_layout(ds, options, schema)
 
 
 class NetCDFDataSource(DataSource):
@@ -30,7 +43,8 @@ class NetCDFDataSource(DataSource):
         df = spark.read.format("netcdf").option("variables", "air").load("data/*.nc")
 
     Each row is one point of the variables' grid: one column per dimension
-    (coordinate value or index) and one per variable.
+    (coordinate value or index) and one per variable. Pass a schema with a
+    subset of these columns (``spark.read.schema(...)``) to read only them.
     """
 
     @classmethod
@@ -43,32 +57,25 @@ class NetCDFDataSource(DataSource):
     def schema(self) -> StructType:
         return _infer(self._options()).to_struct_type()
 
-    def reader(self, schema: StructType) -> "NetCDFReader":
-        return NetCDFReader(self._options(), schema)
+    def reader(self, schema: StructType) -> "NetCDFScanReader":
+        options = self._options()
+        if options.filter_pushdown:
+            return NetCDFReader(options, schema)
+        return NetCDFScanReader(options, schema)
 
 
-class NetCDFReader(DataSourceReader):
-    """Plans partitions on the driver and reads them on executors."""
+class NetCDFScanReader(DataSourceReader):
+    """Plans partitions on the driver and reads them on executors.
+
+    This reader does not implement ``pushFilters``, so it also works when
+    ``spark.sql.python.filterPushdown.enabled`` is off (Spark refuses a reader
+    that implements it in that case). Every file is read in full.
+    """
 
     def __init__(self, options: NetCDFOptions, schema: StructType):
         self.options = options
-        self.layout = _infer(options)
+        self.layout = _layout_for(options, schema)
         self.pushed_filters: List[Filter] = []
-        expected = self.layout.to_struct_type()
-        if [f.name for f in schema.fields] != [f.name for f in expected.fields]:
-            raise ValueError(
-                "A user-specified schema is not supported by the netcdf data source; "
-                f"the inferred schema is {expected.simpleString()}"
-            )
-
-    def pushFilters(self, filters: List[Filter]) -> Iterable[Filter]:
-        """Use filters on dimension columns to skip reading non-matching indices.
-
-        Every filter is still returned, so Spark re-checks it on the rows read:
-        pruning is by index range and may keep a few non-matching rows.
-        """
-        self.pushed_filters = supported_filters(filters, self.layout)
-        return filters
 
     def _file_ranges(self, ds) -> Sequence[tuple]:
         ranges = []
@@ -97,3 +104,16 @@ class NetCDFReader(DataSourceReader):
 
     def read(self, partition: NetCDFPartition) -> Iterator[pa.RecordBatch]:
         yield from read_partition(partition, self.layout, self.options)
+
+
+class NetCDFReader(NetCDFScanReader):
+    """The default reader: it also uses pushed filters to skip slices."""
+
+    def pushFilters(self, filters: List[Filter]) -> Iterable[Filter]:
+        """Use filters on dimension columns to skip reading non-matching indices.
+
+        Every filter is still returned, so Spark re-checks it on the rows read:
+        pruning is by index range and may keep a few non-matching rows.
+        """
+        self.pushed_filters = supported_filters(filters, self.layout)
+        return filters

@@ -135,3 +135,24 @@ def test_unknown_variable_fails(spark, small_file):
 def test_missing_path_fails(spark, tmp_path):
     with pytest.raises(Exception, match="does not exist"):
         read(spark, str(tmp_path / "missing.nc")).schema
+
+
+def test_user_schema_prunes_columns(spark, small_file):
+    full = read(spark, small_file)
+    df = spark.read.format("netcdf").schema("humidity float, lat float").load(small_file)
+    assert df.columns == ["humidity", "lat"]
+    assert df.count() == full.count()
+    expected = sorted((r.humidity, r.lat) for r in full.select("humidity", "lat").collect())
+    actual = sorted((r.humidity, r.lat) for r in df.collect())
+    assert actual == expected
+
+
+def test_user_schema_with_pushdown(spark, small_file):
+    df = spark.read.format("netcdf").schema("air float, lat float").load(small_file)
+    full = read(spark, small_file)
+    assert df.filter(df.lat >= 20).count() == full.filter(full.lat >= 20).count()
+
+
+def test_filter_pushdown_option_off(spark, small_file):
+    df = read(spark, small_file, filterPushdown="false")
+    assert df.filter(df.lat >= 20).count() == read(spark, small_file).filter("lat >= 20").count()
