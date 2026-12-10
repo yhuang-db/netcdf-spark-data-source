@@ -10,6 +10,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.ticker  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS = os.path.join(ROOT, "experiments", "results")
@@ -62,6 +63,103 @@ def pushdown_figure():
     fig.savefig(os.path.join(FIGURES, "pushdown.png"))
 
 
+def _style(ax, xlabel=None, ylabel=None):
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color("#cccccc")
+    ax.tick_params(labelsize=7, colors=TEXT2)
+    ax.yaxis.grid(True, color="#eeeeee")
+    ax.set_axisbelow(True)
+    if xlabel:
+        ax.set_xlabel(xlabel, fontsize=7, color=TEXT2)
+    if ylabel:
+        ax.set_ylabel(ylabel, fontsize=7, color=TEXT2)
+
+
+def paper_figures():
+    """Column-width vector figures for the LaTeX paper."""
+    os.makedirs(FIGURES, exist_ok=True)
+    short = {"point": "Point", "region": "US box", "day": "Day", "hour": "Hour",
+             "region_day": "Box+day", "full": "Full"}
+
+    # Pushdown: grouped vertical bars, log scale.
+    rows = load("warm", "pushdown")
+    order = ["point", "region", "day", "hour", "region_day", "full"]
+    on = {r["query"]: r["median_s"] for r in rows if r["pushdown"]}
+    off = {r["query"]: r["median_s"] for r in rows if not r["pushdown"]}
+    fig, ax = plt.subplots(figsize=(3.4, 1.7))
+    w = 0.38
+    for i, q in enumerate(order):
+        ax.bar(i - w / 2 - 0.01, off[q], w, color=OFF, edgecolor="white", linewidth=0.8)
+        ax.bar(i + w / 2 + 0.01, on[q], w, color=ON, edgecolor="white", linewidth=0.8)
+        ax.text(i + w / 2 + 0.01, on[q] * 1.08, f"{on[q]:.2f}", ha="center", fontsize=5.5, color=TEXT)
+    ax.set_yscale("log")
+    ax.set_yticks([0.1, 1, 10])
+    ax.set_yticklabels(["0.1", "1", "10"])
+    ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax.set_ylim(0.1, 15)
+    ax.set_xticks(range(len(order)))
+    ax.set_xticklabels([short[q] for q in order], fontsize=7, color=TEXT)
+    _style(ax, ylabel="Time (s, log)")
+    ax.legend([plt.Rectangle((0, 0), 1, 1, color=OFF), plt.Rectangle((0, 0), 1, 1, color=ON)],
+              ["Pushdown off", "Pushdown on"], fontsize=6, frameon=False, ncol=2,
+              loc="lower center", bbox_to_anchor=(0.5, 1.0))
+    fig.tight_layout(pad=0.3)
+    fig.savefig(os.path.join(FIGURES, "pushdown.pdf"))
+    plt.close(fig)
+
+    # Schema pruning: time per schema for three queries.
+    rows = load("warm", "pruning")
+    queries = ["region", "day", "full"]
+    schemas = [("all_columns", "All 10 columns", OFF), ("dims_and_t2m", "Dims + t2m (4)", ON),
+               ("time_and_t2m", "time + t2m (2)", "#00b894")]
+    val = {(r["query"], r["schema"]): r["median_s"] for r in rows}
+    fig, ax = plt.subplots(figsize=(3.4, 1.7))
+    w = 0.26
+    for k, (key, label, color) in enumerate(schemas):
+        for i, q in enumerate(queries):
+            if (q, key) in val:
+                x = i + (k - 1) * (w + 0.02)
+                ax.bar(x, val[(q, key)], w, color=color, edgecolor="white", linewidth=0.8,
+                       label=label if i == 2 else None)
+                ax.text(x, val[(q, key)] + 0.25, f"{val[(q, key)]:.1f}", ha="center", fontsize=5.5, color=TEXT)
+    ax.set_xticks(range(len(queries)))
+    ax.set_xticklabels(["US box (168 h)", "One day", "Full scan"], fontsize=7, color=TEXT)
+    _style(ax, ylabel="Time (s)")
+    ax.legend(fontsize=6, frameon=False, ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1.0))
+    fig.tight_layout(pad=0.3)
+    fig.savefig(os.path.join(FIGURES, "pruning.pdf"))
+    plt.close(fig)
+
+    # Scaling and partition size, side by side.
+    scaling = {(r["query"], r["cores"]): r["median_s"] for r in load("warm", "scaling")}
+    chunks = load("warm", "chunks")
+    for name, xs, series, xlabel, logx in (
+        ("scaling", [1, 2, 4], [("Full scan", [scaling[("full", c)] for c in (1, 2, 4)], ON),
+                                ("US box", [scaling[("region", c)] for c in (1, 2, 4)], OFF)], "Cores", False),
+        ("chunks", [r["partitions"] for r in chunks], [("Full scan", [r["median_s"] for r in chunks], ON)],
+         "Partitions", True),
+    ):
+        fig, ax = plt.subplots(figsize=(1.65, 1.4))
+        for label, ys, color in series:
+            ax.plot(xs, ys, color=color, linewidth=1.5, marker="o", markersize=3.5, label=label)
+            for x, y in zip(xs, ys):
+                ax.text(x, y * 1.06 + 0.1, f"{y:.1f}", ha="center", fontsize=5.5, color=TEXT)
+        if logx:
+            ax.set_xscale("log")
+        ax.set_xticks(xs)
+        ax.set_xticklabels([str(x) for x in xs])
+        ax.minorticks_off()
+        _style(ax, xlabel=xlabel, ylabel="Time (s)")
+        ax.set_ylim(0, max(max(s[1]) for s in series) * 1.2)
+        if len(series) > 1:
+            ax.legend(fontsize=5.5, frameon=False)
+        fig.tight_layout(pad=0.3)
+        fig.savefig(os.path.join(FIGURES, f"{name}.pdf"))
+        plt.close(fig)
+
+
 def tables():
     out = []
     warm = {(r["query"], r["pushdown"]): r for r in load("warm", "pushdown")}
@@ -109,5 +207,5 @@ def tables():
 
 
 if __name__ == "__main__":
-    pushdown_figure()
+    paper_figures()
     print(tables())

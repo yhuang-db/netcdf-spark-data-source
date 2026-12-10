@@ -1,0 +1,105 @@
+\section{\sys Query Signature}
+\label{sec:Qsignature}
+
+This section presents the data model and query signature of \sys along with its four most common query types, which drive the design of its predicate pushdown and schema pruning.
+
+\subsection{Data Model}
+\label{subsec:datamodel}
+
+A NetCDF dataset $D$ has named dimensions $d_1, \dots, d_k$ with sizes $n_1, \dots, n_k$. A dimension $d_j$ may have a \emph{coordinate variable} $c_j$, a one-dimensional variable named after the dimension that holds its coordinate values, e.g., latitudes, longitudes, and times. A \emph{data variable} $v$ is an array over an ordered subset of the dimensions. In an hourly ERA5 file, for example, the 2-meter temperature \texttt{t2m} has shape (\emph{time}, \emph{latitude}, \emph{longitude}) $=$ (24, 721, 1440), and the three coordinates hold the hours of one day, latitudes from 90 to $-$90, and longitudes from 0 to 359.75 degrees east.
+
+For a set of variables $V = \{v_1, \dots, v_m\}$ that share the dimensions $(d_1, \dots, d_k)$, \sys exposes the relation
+\[
+\begin{aligned}
+T(D, V) = \{\, & (c_1[i_1], \dots, c_k[i_k], v_1[\mathbf{i}], \dots, v_m[\mathbf{i}]) \mid \\
+                 & \mathbf{i} \in [0,n_1) \times \dots \times [0,n_k) \,\}
+\end{aligned}
+\]
+with one row per grid index $\mathbf{i} = (i_1, \dots, i_k)$. A dimension without a coordinate variable contributes its integer index. Values are decoded according to the CF conventions~\cite{CF}: times on standard calendars become UTC timestamps, fill values and NaN become \texttt{NULL}, and packed integers are unpacked with their scale factor and offset. Over a set of files $P = \{D_1, \dots, D_r\}$, the table is the union $\bigcup_t T(D_t, V)$, so files split along time are read together. For example, a week of ERA5 temperature is the table (\emph{time}, \emph{latitude}, \emph{longitude}, \emph{t2m}) with 174 million rows.
+
+\subsection{Query Signature}
+\label{subsec:signature}
+
+\sys is designed to support the following query signature, which represents the family of queries posed by climate scientists to gridded datasets such as ERA5~\cite{ERA5}.
+
+\vspace{-1pt}
+\begin{small}
+\begin{verbatim}
+  SELECT <Dimension columns>, <[ <Aggregate> ] variable>
+    FROM NetCDF(<Files>, <Options>)
+   WHERE <Spatial Predicate> AND <Temporal Predicate>
+         [ AND <Value Predicate> ]
+  [ GROUP BY <Dimension columns or expressions>
+    [ HAVING <group predicate> ] ]
+\end{verbatim}
+\end{small}
+\vspace{-2pt}
+
+The \emph{Files} are a file, a directory, a glob, or a list of them, and the \emph{Options} select variables and decoding. The spatial and temporal predicates are conjunctions of comparisons ($=, <, \le, >, \ge$, \texttt{IN}) between a dimension column and a constant; default predicates cover the whole grid and time range. Value predicates on data variables, grouping, and aggregation can be any Spark SQL expression. \sys evaluates the spatial and temporal predicates and the projection inside the reader (Section~\ref{sec:datasource}); Spark evaluates the rest. In PySpark the signature reads:
+
+\vspace{-1pt}
+\begin{small}
+\begin{verbatim}
+  spark.read.format("netcdf").schema(S).options(**O)
+       .load(P).filter(phi).groupBy(...).agg(...)
+\end{verbatim}
+\end{small}
+\vspace{-2pt}
+
+\subsection{Most Common Query Types}
+\label{subsec:commonqueries}
+
+Below are four of the most common basic query types. Other queries can be composed from these basic ones.
+
+\noindent \textbf{Point Time Series Query.} This query requests the values of a variable at one grid point over a period. For example, \emph{``Get the hourly temperature near Boulder, Colorado in the first week of 2020''}, where the spatial predicate is one grid point and the temporal predicate is one week.
+
+\vspace{-1pt}
+\begin{small}
+\begin{verbatim}
+  SELECT time, t2m
+    FROM ERA5
+   WHERE latitude = 40.0 AND longitude = 255.0
+     AND time BETWEEN '2020-01-01' AND '2020-01-07 23:00'
+\end{verbatim}
+\end{small}
+\vspace{-2pt}
+
+\noindent \textbf{Spatial Range Query.} This query requests a variable within a spatial range, e.g., \emph{``Get the average temperature over the contiguous United States''}.
+
+\vspace{-1pt}
+\begin{small}
+\begin{verbatim}
+  SELECT Avg(t2m)
+    FROM ERA5
+   WHERE latitude BETWEEN 25 AND 50
+     AND longitude BETWEEN 235 AND 295
+\end{verbatim}
+\end{small}
+\vspace{-2pt}
+
+\noindent \textbf{Temporal Range Query.} This query requests a variable over the whole world within a temporal range, e.g., \emph{``Get the global average temperature on January 4, 2020''}.
+
+\vspace{-1pt}
+\begin{small}
+\begin{verbatim}
+  SELECT Avg(t2m)
+    FROM ERA5
+   WHERE time >= '2020-01-04' AND time < '2020-01-05'
+\end{verbatim}
+\end{small}
+\vspace{-2pt}
+
+\noindent \textbf{Daily Aggregate Query.} This query aggregates hourly values into daily ones for each grid point, which is how the ERA5 daily aggregates of Earth Engine~\cite{ERA5Daily} are defined. For example, \emph{``Get the daily mean, minimum, and maximum temperature and total precipitation of each grid point in the United States''}.
+
+\vspace{-1pt}
+\begin{small}
+\begin{verbatim}
+  SELECT to_date(time), latitude, longitude,
+         Avg(t2m), Min(t2m), Max(t2m), Sum(tp)
+    FROM ERA5
+   WHERE latitude BETWEEN 25 AND 50
+     AND longitude BETWEEN 235 AND 295
+  GROUP BY to_date(time), latitude, longitude
+\end{verbatim}
+\end{small}
+\vspace{-2pt}

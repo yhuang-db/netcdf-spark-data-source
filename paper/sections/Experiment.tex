@@ -1,0 +1,91 @@
+\section{Experimental Results}
+\label{sec:experiments}
+
+This section evaluates the performance of \sys, based on its open-source release at \url{https://github.com/yhuang-db/netcdf-spark-data-source}. Every number below comes from \texttt{experiments/benchmark.py} in that repository, and the raw results are stored next to it. We focus on the two optimizations of Section~\ref{sec:datasource}, predicate pushdown and schema pruning, and then study scalability, an end-to-end daily aggregation, and the overhead of the relational view against direct array access.
+
+We compare \sys with two alternatives: (1)~A \textbf{straightforward} reader, which is \sys with \texttt{filterPushdown=false}: it reads every grid point of every selected variable and lets Spark filter. This is what a NetCDF connector on the Python Data Source API does without the techniques of Section~\ref{sec:datasource}. (2)~\textbf{netCDF4+NumPy}, a single Python process that reads the same hyperslabs with netCDF4-python~\cite{netCDF4py} and aggregates them with NumPy without materializing rows; it is a lower bound for reading the data, not a query engine.
+
+\noindent \textbf{Data.} We use hourly ERA5~\cite{ERA5} single-level data from January 1 to 7, 2020, downloaded from the public ARCO-ERA5 bucket~\cite{ARCO-ERA5}, which is the hourly source of the ERA5 daily aggregates of Earth Engine~\cite{ERA5Daily}. We take the seven variables behind its bands: 2-meter temperature (\texttt{t2m}) and dewpoint (\texttt{d2m}), total precipitation (\texttt{tp}), surface and mean sea level pressure (\texttt{sp}, \texttt{msl}), and the 10-meter wind components (\texttt{u10}, \texttt{v10}). Each file holds one variable for one day: 24 hourly fields on the 721 $\times$ 1440 grid, stored as packed 16-bit integers in NetCDF-3 format, 47.5MB per file. The dataset has 49 files (2.3GB), and each variable has 174,424,320 grid points for the week.
+
+\noindent \textbf{Environment.} All experiments are performed on a Linux virtual machine with 4 vCPUs@2.3GHz, 15GB memory, and an SSD, using PySpark 4.3.0 in local mode with an 8GB driver, OpenJDK 21, netCDF4-python 1.7.5, PyArrow 26, and NumPy 2.5. Unless mentioned otherwise, we use 4 cores and \texttt{chunkSize=6}, i.e., four partitions per daily file. Every query computes \texttt{count(*)} and \texttt{Avg(t2m)} on a fresh DataFrame; we run it once to warm up and report the median of three runs. Results are identical with and without each optimization.
+
+\noindent \textbf{Queries.} We use the query types of Section~\ref{subsec:commonqueries} on the \texttt{t2m} files: a point time series at 40N, 255E (\emph{Point}, 168 rows); a spatial range over the contiguous United States, 25 to 50N and 235 to 295E (\emph{US box}, 4.09M rows); temporal ranges of one day (\emph{Day}, 24.9M rows) and one hour (\emph{Hour}, 1.04M rows); their combination (\emph{Box+day}, 0.58M rows); and a full scan (\emph{Full}, 174.4M rows).
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figures/pushdown.pdf}
+    \vspace{-20pt}
+    \caption{Impact of Predicate Pushdown}
+    \vspace{-12pt}
+    \label{fig:pushdown}
+\end{figure}
+
+\noindent \textbf{Impact of Predicate Pushdown.} Figure~\ref{fig:pushdown} gives the query time with and without pushdown. Without pushdown, every query costs a full scan of 6.4 to 7.4 seconds. With pushdown, the reader produces exactly the rows the query returns, as the selections are contiguous on the grid, and the time follows the selected volume: 1.09s for the point query (6.5$\times$ faster), 0.88s for the US box (8.4$\times$), 1.05s for one day (6.5$\times$), 0.30s for one hour (22.2$\times$), and 0.23s for one day over the US box (30.6$\times$). Temporal predicates also skip files: the day and hour queries open a single file out of seven. The point query reads only 168 values, yet takes about one second, which is the fixed cost of opening seven files on the driver to read coordinates and scheduling 28 small tasks. Pushdown has no measurable cost when the predicate selects everything (6.62s vs.\ 6.43s for the full scan, within run-to-run variation). When we drop the operating system page cache before each run, times change by at most 0.7s, as \sys is CPU bound on this machine: pushdown saves decoding and data transfer more than disk I/O.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{figures/pruning.pdf}
+    \vspace{-20pt}
+    \caption{Impact of Schema Pruning}
+    \vspace{-12pt}
+    \label{fig:pruning}
+\end{figure}
+
+\noindent \textbf{Impact of Schema Pruning.} Figure~\ref{fig:pruning} reads all seven variables with \texttt{mergeVariables} (49 files, 10 columns) and computes the same \texttt{Avg(t2m)} with three schemas: the inferred one (\emph{All 10 columns}), the three dimensions plus \texttt{t2m}, and \emph{time} plus \texttt{t2m}. Without pruning, the reader decodes and ships all seven variables although the query uses one. Naming the needed columns cuts the full scan from 14.1s to 6.8s (2.1$\times$), and dropping the latitude and longitude columns cuts it further to 5.9s (2.4$\times$). For the US box query the gain is 1.5$\times$ (2.0s to 1.3s). Pruning composes with pushdown: for one day, pushdown limits the read to that day's files and pruning to one variable, so one file is opened instead of seven, and the time drops from 2.7s to 1.3s. Comparing with Figure~\ref{fig:pushdown} also gives the cost of variable merging itself: with the same columns, the one-day query takes 1.48s on the merged dataset and 1.05s on the \texttt{t2m} files alone, as the planner opens all 49 file headers and hashes their coordinates to group them.
+
+\begin{figure}[t]
+    \centering
+    \subfigure[Number of cores]{
+        \label{fig:scaling}
+        \includegraphics[width=0.46\linewidth]{figures/scaling.pdf}
+    }
+    \subfigure[Partitions for full scan]{
+        \label{fig:chunks}
+        \includegraphics[width=0.46\linewidth]{figures/chunks.pdf}
+    }
+    \vspace{-12pt}
+    \caption{Scalability and Partition Size}
+    \vspace{-12pt}
+    \label{fig:scalability}
+\end{figure}
+
+\noindent \textbf{Scalability.} Figure~\ref{fig:scaling} varies the number of Spark cores from 1 to 4. The full scan scales almost linearly to two cores (23.8s to 11.4s) and reaches 3.4$\times$ on four cores (6.9s), i.e., 25 million grid points per second. The US box query is dominated by the fixed planning and scheduling cost and stops improving after two cores (2.4s, 1.4s, 1.3s).
+
+\noindent \textbf{Impact of Partition Size.} Figure~\ref{fig:chunks} varies \texttt{chunkSize} from 24 hours (one partition per file, 7 partitions) to one hour (168 partitions) for the full scan. Partition size has a broad optimum: 7 to 28 partitions on 4 cores are within 0.5s of each other, while one-hour partitions add 58\% per-task overhead (9.8s).
+
+\begin{table}[t]
+    \centering
+    \begin{tabular}{l|r|r}
+        \toprule
+        Region             & Output rows & Time   \\
+        \midrule
+        Contiguous US box  & 170,387     & 3.66s  \\
+        Global             & 7,267,680   & 46.05s \\
+        \bottomrule
+    \end{tabular}
+    \caption{ERA5 daily aggregates from one week of hourly data (7 variables in, 9 bands out)}
+    \label{table:daily}
+    \vspace{-20pt}
+\end{table}
+
+\noindent \textbf{End-to-End Daily Aggregates.} Table~\ref{table:daily} runs the daily aggregate query type to reproduce the nine bands of the Earth Engine ERA5 daily dataset~\cite{ERA5Daily}: daily mean, minimum, and maximum 2-meter temperature, mean dewpoint, total precipitation, mean surface and sea level pressure, and mean 10-meter wind components. The query reads the seven variables with \texttt{mergeVariables}, groups by date and grid point, and writes Parquet. The global run aggregates 1.22 billion hourly values into 7.27 million daily grid-point rows in 46s on four cores. With the US box pushed down, the same pipeline takes 3.7s.
+
+\begin{table}[t]
+    \centering
+    \begin{tabular}{l|r|r}
+        \toprule
+        Query   & netCDF4+NumPy & \sys  \\
+        \midrule
+        Point   & 0.02s         & 1.09s \\
+        US box  & 0.03s         & 0.88s \\
+        Full    & 1.33s         & 6.62s \\
+        \bottomrule
+    \end{tabular}
+    \caption{Direct array access vs.\ \sys (warm cache)}
+    \label{table:native}
+    \vspace{-20pt}
+\end{table}
+
+\noindent \textbf{Overhead of the Relational View.} Table~\ref{table:native} compares \sys with single-process netCDF4+NumPy code that reads the same hyperslabs and averages them. Direct array code is 5$\times$ faster for the full scan and far faster for small selections. The difference is the price of the relational view: every grid point becomes a row with its coordinates, crosses from Python to the JVM as Arrow, and passes through Spark's scheduler. \sys pays it to make the data available to arbitrary Spark SQL, e.g., joins with tabular data, grouping by any key, and writing to any Spark sink, and to scale out across a cluster, which a single-process script does not do.
+
+\noindent \textbf{Threats to Validity.} All measurements are on one 4-vCPU machine in Spark local mode, over one week of data that fits in memory; a cluster adds network and storage effects that we did not measure. Run-to-run variation was up to about one second on full scans.

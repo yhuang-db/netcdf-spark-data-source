@@ -1,0 +1,31 @@
+\section{Introduction}
+\label{sec:introduction}
+
+Climate scientists face the challenge that even though there are huge amounts of gridded climate datasets archived online (e.g., ERA5~\cite{ERA5,HBB+20}), they are not easy to analyze with the data systems the rest of their organizations use. ERA5 provides hourly estimates of hundreds of atmospheric, land, and ocean variables at 0.25 $\times$ 0.25 latitude longitude degree spatial resolution for the whole world from 1940 to present. Such datasets are produced and distributed as NetCDF~\cite{RD90} files: self-describing multidimensional arrays with named dimensions, coordinate variables, and metadata conventions (CF~\cite{CF}) for units, calendars, missing values, and packing. Meanwhile, analysis platforms increasingly speak SQL and DataFrames, and Apache Spark~\cite{ZCD+12,AXL+15} is the default engine for large-scale data processing in many organizations. Spark, however, has no NetCDF reader.
+
+Currently, scientists who want ERA5 in Spark employ one of the following three options: (1)~Convert the arrays to a tabular format, such as Parquet~\cite{Parquet}, with an external script, then load the copy into Spark. This duplicates the data, delays analysis by the conversion time, and the copy has to be kept in sync with the archive. (2)~Use a curated catalog, e.g., Google Earth Engine~\cite{GHD+17}, which publishes ERA5 daily aggregates as an image collection~\cite{ERA5Daily}. This is convenient but restricted to the products and the platform the catalog offers. (3)~Analyze the arrays with array-native Python tools, e.g., Xarray~\cite{HH17} and Dask~\cite{Dask}, on cloud-optimized copies such as ARCO-ERA5~\cite{ARCO-ERA5,AAB+21}. This works well for array computations, but leaves the data outside Spark SQL, where it would be joined with tabular data and shared with other pipelines.
+
+Spark~4 introduced the Python Data Source API~\cite{PyDataSource}, which lets a connector be written in pure Python and reuse the scientific Python stack (netCDF4-python~\cite{netCDF4py}, NumPy, and Apache Arrow~\cite{Arrow}). A straightforward NetCDF connector on this API, however, reads every grid point of every variable for every query. Table~\ref{table:teaser} gives performance measures of three queries on one week of hourly ERA5 2-meter temperature (174 million grid points, 7 files). Though the point query returns 168 rows, the straightforward reader produces all 174 million rows and lets Spark discard them, so all three queries take about 7 seconds regardless of their result size.
+
+\begin{table}[t]
+    \setlength{\tabcolsep}{2.5pt}
+    \centering
+    \small
+    \begin{tabular}{l|r|rr||rr}
+        \toprule
+        \multirow{2}{*}{Query} & \multirow{2}{*}{Result rows} & \multicolumn{2}{c||}{Straightforward} & \multicolumn{2}{c}{\sys} \\
+                               &                              & Rows read & Time                      & Rows read & Time  \\
+        \midrule
+        Point, 1 week           & 168       & 174.4M & 7.11s & 168   & 1.09s \\
+        US box, 1 day           & 584,184   & 174.4M & 7.08s & 0.58M & 0.23s \\
+        Global, 1 hour          & 1,038,240 & 174.4M & 6.65s & 1.04M & 0.30s \\
+        \bottomrule
+    \end{tabular}
+    \caption{Query performance on one week of hourly ERA5 data}
+    \label{table:teaser}
+    \vspace{-20pt}
+\end{table}
+
+This paper presents \sys; an open-source NetCDF connector for Apache Spark built on the Python Data Source API. \sys exposes a NetCDF dataset as a relational table with one row per grid point, one column per dimension coordinate, and one column per variable, and decodes CF times, fill values, and packed integers on the fly. \sys is built with three main concepts in mind: (1)~\emph{Queries are spatio-temporal.} Climate queries ask for a variable within spatial and temporal ranges, e.g., a point time series, a region, or a period. \sys pushes such predicates into the reader, which turns them into index ranges over the coordinate variables and reads only the matching hyperslab of each file, skipping files outside the temporal range altogether. (2)~\emph{Queries touch few variables.} ERA5 has hundreds of variables, yet a query typically aggregates one or two. Since the Python Data Source API does not tell a reader which columns a query needs, \sys uses the schema supplied by the user to prune variables and coordinate columns before they are read. (3)~\emph{Archives are split by time and by variable.} Public mirrors store one file per variable per day. \sys reads a directory or glob of files as one table and joins variables stored in separate files on their shared grid without a shuffle. For the queries in Table~\ref{table:teaser}, \sys reads exactly the result rows and answers them in 0.23 to 1.09 seconds.
+
+The rest of this paper is organized as follows. Section~\ref{sec:Qsignature} presents the query signature and its common query types. Section~\ref{sec:architecture} describes the architecture of \sys. Section~\ref{sec:datasource} details its predicate pushdown and schema pruning on top of the Python Data Source API. Section~\ref{sec:experiments} evaluates \sys on ERA5, Section~\ref{sec:related} discusses related work, and Section~\ref{sec:conclusion} concludes the paper.
